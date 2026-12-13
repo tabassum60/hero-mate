@@ -1,0 +1,9 @@
+services:
+  hero-mate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hero-mate-web
+    ports:
+      - "8080:80"
+    restart: unless-stopped
