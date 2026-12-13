@@ -13,13 +13,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  docker-build-and-test:
-    name: Build & Smoke Test
+  lint-build-scan:
+    name: Lint, Build, Scan & Smoke Test
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -33,11 +38,29 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test container
+      - name: Scan image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: hero-mate:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Smoke test hardened container
         run: |
-          docker run -d --name hero-mate-test -p 8080:80 hero-mate:ci
+          docker run -d \
+            --name hero-mate-test \
+            --read-only \
+            --tmpfs /tmp:uid=101,gid=101,mode=1777 \
+            --tmpfs /var/cache/nginx:uid=101,gid=101,mode=0755 \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            -p 8080:8080 \
+            hero-mate:ci
           trap "docker rm -f hero-mate-test" EXIT
           sleep 2
-          curl -fsS http://127.0.0.1:8080/ > /dev/null
+          curl -fsSI http://127.0.0.1:8080/ | grep -qi "X-Content-Type-Options: nosniff"
           curl -fsS http://127.0.0.1:8080/pages/pricing.html > /dev/null
-          echo "✅ Container smoke test passed"
+          echo "✅ Hardened container smoke test passed"

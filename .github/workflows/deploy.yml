@@ -14,16 +14,20 @@ concurrency:
 
 env:
   ECR_REPOSITORY: hero-mate
-  AWS_REGION: ${{ secrets.AWS_REGION || 'us-east-1' }}
 
 jobs:
   test:
-    name: Build & Smoke Test
+    name: Lint, Build, Scan & Smoke Test
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -37,14 +41,32 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test container
+      - name: Scan image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.ECR_REPOSITORY }}:test
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Smoke test hardened container
         run: |
-          docker run -d --name hero-mate-test -p 8080:80 ${{ env.ECR_REPOSITORY }}:test
+          docker run -d \
+            --name hero-mate-test \
+            --read-only \
+            --tmpfs /tmp:uid=101,gid=101,mode=1777 \
+            --tmpfs /var/cache/nginx:uid=101,gid=101,mode=0755 \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            -p 8080:8080 \
+            ${{ env.ECR_REPOSITORY }}:test
           trap "docker rm -f hero-mate-test" EXIT
           sleep 2
-          curl -fsS http://127.0.0.1:8080/ > /dev/null
+          curl -fsSI http://127.0.0.1:8080/ | grep -qi "X-Content-Type-Options: nosniff"
           curl -fsS http://127.0.0.1:8080/pages/pricing.html > /dev/null
-          echo "✅ Smoke test passed"
+          echo "✅ Hardened container smoke test passed"
 
   build-and-push:
     name: Build & Push to Amazon ECR
@@ -63,7 +85,7 @@ jobs:
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
+          aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
 
       - name: Log in to Amazon ECR
         id: login-ecr
@@ -77,6 +99,8 @@ jobs:
         with:
           context: .
           push: true
+          provenance: true
+          sbom: true
           tags: |
             ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
             ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
@@ -95,15 +119,15 @@ jobs:
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
+          aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
 
       - name: Generate short-lived ECR login token
         run: |
-          ECR_PASSWORD=$(aws ecr get-login-password --region "${{ env.AWS_REGION }}")
+          ECR_PASSWORD=$(aws ecr get-login-password --region "${{ secrets.AWS_REGION || 'us-east-1' }}")
           echo "::add-mask::$ECR_PASSWORD"
           echo "ECR_PASSWORD=$ECR_PASSWORD" >> "$GITHUB_ENV"
 
-      - name: Deploy container via SSH
+      - name: Deploy hardened container via SSH
         uses: appleboy/ssh-action@v1.2.0
         env:
           ECR_PASSWORD: ${{ env.ECR_PASSWORD }}
@@ -116,7 +140,7 @@ jobs:
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           envs: ECR_PASSWORD,ECR_REGISTRY,ECR_REPOSITORY,IMAGE_TAG
           script: |
-            set -e
+            set -euo pipefail
             IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
 
             echo "$ECR_PASSWORD" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
@@ -128,8 +152,15 @@ jobs:
             docker run -d \
               --name hero-mate-web \
               --restart unless-stopped \
-              -p 80:80 \
+              --read-only \
+              --tmpfs /tmp:uid=101,gid=101,mode=1777 \
+              --tmpfs /var/cache/nginx:uid=101,gid=101,mode=0755 \
+              --cap-drop=ALL \
+              --security-opt=no-new-privileges:true \
+              -p 80:8080 \
               "$IMAGE"
 
+            sleep 2
+            curl -fsS http://127.0.0.1/ > /dev/null
             docker image prune -f
-            echo "✅ Deployed $IMAGE successfully"
+            echo "✅ Deployed hardened container $IMAGE successfully"
