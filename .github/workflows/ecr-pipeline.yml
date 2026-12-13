@@ -113,7 +113,7 @@ jobs:
   deploy-ec2:
     name: Deploy to EC2
     needs: push-to-ecr
-    if: ${{ secrets.EC2_HOST != '' }}
+    if: vars.ENABLE_EC2_DEPLOY == 'true'
     runs-on: ubuntu-latest
 
     steps:
