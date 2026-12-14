@@ -78,25 +78,62 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify AWS secrets are configured
+      - name: Verify and sanitize AWS credentials
+        id: aws-creds
         env:
-          HAS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
-          HAS_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
+          RAW_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          RAW_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          RAW_REGION: ${{ secrets.AWS_REGION }}
         run: |
+          set -euo pipefail
+          strip_ws() {
+            printf '%s' "$1" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+          }
+
+          KEY_ID=$(strip_ws "$RAW_KEY_ID")
+          SECRET=$(strip_ws "$RAW_SECRET")
+          REGION=$(strip_ws "${RAW_REGION:-us-east-1}")
+          [ -z "$REGION" ] && REGION="us-east-1"
+
           echo "Repository: ${{ github.repository }}"
-          echo "AWS_ACCESS_KEY_ID set: $HAS_KEY_ID"
-          echo "AWS_SECRET_ACCESS_KEY set: $HAS_SECRET"
-          if [ "$HAS_KEY_ID" != "true" ] || [ "$HAS_SECRET" != "true" ]; then
+          echo "AWS_ACCESS_KEY_ID set: $([ -n "$KEY_ID" ] && echo true || echo false)"
+          echo "AWS_SECRET_ACCESS_KEY set: $([ -n "$SECRET" ] && echo true || echo false)"
+          echo "AWS_REGION: $REGION"
+
+          if [ -z "$KEY_ID" ] || [ -z "$SECRET" ]; then
             echo "❌ Add AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY under Settings -> Secrets and variables -> Actions -> Repository secrets."
             exit 1
           fi
 
+          if ! printf '%s' "$KEY_ID" | grep -Eq '^[A-Za-z0-9]+$'; then
+            echo "❌ AWS_ACCESS_KEY_ID contains invalid characters (check for quotes, spaces, or wrong value)."
+            exit 1
+          fi
+
+          if printf '%s' "$SECRET" | grep -Eq '[[:space:]"'\'']'; then
+            echo "❌ AWS_SECRET_ACCESS_KEY contains whitespace or quotes. Re-paste it cleanly in GitHub Secrets."
+            exit 1
+          fi
+
+          if ! printf '%s' "$REGION" | grep -Eq '^[a-z0-9-]+$'; then
+            echo "❌ AWS_REGION ('$REGION') contains invalid characters (example: us-east-1)."
+            exit 1
+          fi
+
+          echo "::add-mask::$KEY_ID"
+          echo "::add-mask::$SECRET"
+          {
+            echo "CLEAN_AWS_ACCESS_KEY_ID=$KEY_ID"
+            echo "CLEAN_AWS_SECRET_ACCESS_KEY=$SECRET"
+            echo "CLEAN_AWS_REGION=$REGION"
+          } >> "$GITHUB_ENV"
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
+          aws-access-key-id: ${{ env.CLEAN_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ env.CLEAN_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.CLEAN_AWS_REGION }}
 
       - name: Ensure ECR repository exists
         run: |
@@ -130,16 +167,39 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Sanitize AWS credentials
+        env:
+          RAW_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          RAW_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          RAW_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          strip_ws() {
+            printf '%s' "$1" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+          }
+          KEY_ID=$(strip_ws "$RAW_KEY_ID")
+          SECRET=$(strip_ws "$RAW_SECRET")
+          REGION=$(strip_ws "${RAW_REGION:-us-east-1}")
+          [ -z "$REGION" ] && REGION="us-east-1"
+
+          echo "::add-mask::$KEY_ID"
+          echo "::add-mask::$SECRET"
+          {
+            echo "CLEAN_AWS_ACCESS_KEY_ID=$KEY_ID"
+            echo "CLEAN_AWS_SECRET_ACCESS_KEY=$SECRET"
+            echo "CLEAN_AWS_REGION=$REGION"
+          } >> "$GITHUB_ENV"
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
+          aws-access-key-id: ${{ env.CLEAN_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ env.CLEAN_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.CLEAN_AWS_REGION }}
 
       - name: Generate short-lived ECR login token
         run: |
-          ECR_PASSWORD=$(aws ecr get-login-password --region "${{ secrets.AWS_REGION || 'us-east-1' }}")
+          ECR_PASSWORD=$(aws ecr get-login-password --region "$CLEAN_AWS_REGION")
           echo "::add-mask::$ECR_PASSWORD"
           echo "ECR_PASSWORD=$ECR_PASSWORD" >> "$GITHUB_ENV"
 
