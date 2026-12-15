@@ -203,6 +203,17 @@ jobs:
           echo "::add-mask::$ECR_PASSWORD"
           echo "ECR_PASSWORD=$ECR_PASSWORD" >> "$GITHUB_ENV"
 
+      - name: Verify EC2 deploy secrets
+        env:
+          HAS_HOST: ${{ secrets.EC2_HOST != '' }}
+          HAS_USER: ${{ secrets.EC2_USER != '' }}
+          HAS_KEY: ${{ secrets.SSH_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_HOST" != "true" ] || [ "$HAS_USER" != "true" ] || [ "$HAS_KEY" != "true" ]; then
+            echo "❌ Add EC2_HOST, EC2_USER, and SSH_PRIVATE_KEY under Settings -> Secrets and variables -> Actions -> Repository secrets."
+            exit 1
+          fi
+
       - name: Deploy hardened container via SSH
         uses: appleboy/ssh-action@v1.2.0
         env:
@@ -218,25 +229,44 @@ jobs:
           script: |
             set -euo pipefail
             IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+            PREV_IMAGE=$(docker inspect --format='{{.Config.Image}}' hero-mate-web 2>/dev/null || true)
 
             echo "$ECR_PASSWORD" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
             docker pull "$IMAGE"
 
+            run_container() {
+              docker run -d \
+                --name hero-mate-web \
+                --restart unless-stopped \
+                --read-only \
+                --tmpfs /tmp:uid=101,gid=101,mode=1777 \
+                --tmpfs /var/cache/nginx:uid=101,gid=101,mode=0755 \
+                --cap-drop=ALL \
+                --security-opt=no-new-privileges:true \
+                --memory=256m \
+                --cpus=0.5 \
+                --pids-limit=100 \
+                --log-driver json-file \
+                --log-opt max-size=10m \
+                --log-opt max-file=3 \
+                -p 80:8080 \
+                "$1"
+            }
+
             docker stop hero-mate-web 2>/dev/null || true
             docker rm hero-mate-web 2>/dev/null || true
-
-            docker run -d \
-              --name hero-mate-web \
-              --restart unless-stopped \
-              --read-only \
-              --tmpfs /tmp:uid=101,gid=101,mode=1777 \
-              --tmpfs /var/cache/nginx:uid=101,gid=101,mode=0755 \
-              --cap-drop=ALL \
-              --security-opt=no-new-privileges:true \
-              -p 80:8080 \
-              "$IMAGE"
+            run_container "$IMAGE"
 
             sleep 2
-            curl -fsS http://127.0.0.1/ > /dev/null
+            if ! curl -fsS http://127.0.0.1/ > /dev/null; then
+              echo "❌ Health check failed for $IMAGE"
+              docker rm -f hero-mate-web 2>/dev/null || true
+              if [ -n "$PREV_IMAGE" ]; then
+                echo "↩️ Rolling back to $PREV_IMAGE"
+                run_container "$PREV_IMAGE"
+              fi
+              exit 1
+            fi
+
             docker image prune -f
             echo "✅ Deployed $IMAGE successfully"
